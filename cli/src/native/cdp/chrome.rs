@@ -726,6 +726,11 @@ const STALE_PROFILE_MIN_AGE: Duration = Duration::from_secs(2 * 60 * 60);
 #[cfg(unix)]
 const STALE_PROFILE_MAX_PER_SWEEP: usize = 50;
 
+/// Budget for reading "DevTools listening on ..." from stderr after the
+/// DevToolsActivePort poll has already used its own. A browser that printed the
+/// line did so while starting up, so a short read is enough to reach it.
+const STDERR_FALLBACK_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// What the sweep makes of a temp directory entry. Only `Stale` is removed:
 /// `Active` has a live Chrome on its `SingletonLock`, `Recent` may belong to a
 /// launch still starting, and `Skip` is not a temp profile or cannot be judged.
@@ -1003,13 +1008,17 @@ fn try_launch_chrome_with_seed(
         format!("Failed to launch Chrome at {:?}: {}", chrome_path, e)
     })?;
 
-    // Shared overall deadline so we don't double-wait (poll + stderr fallback).
-    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    // Two separate budgets. The poll and the stderr fallback used to share one
+    // deadline, so a browser that never writes DevToolsActivePort but does print
+    // "DevTools listening on ..." (snap Chromium on Ubuntu, #2673) spent the
+    // whole budget waiting for the file and then had no time left to read the
+    // line it had already printed. The fallback now gets its own short budget.
+    let primary_deadline = std::time::Instant::now() + Duration::from_secs(30);
 
     // Primary path: use DevToolsActivePort written into user-data-dir.
     // This is more reliable on Windows than scraping stderr for "DevTools listening on ...",
     // which can be missing/empty depending on how Chrome is launched.
-    let ws_url = match wait_for_devtools_active_port(&mut child, &user_data_dir, deadline) {
+    let ws_url = match wait_for_devtools_active_port(&mut child, &user_data_dir, primary_deadline) {
         Ok(url) => url,
         Err(primary_err) => {
             // Fallback: scrape stderr (legacy behavior) for better diagnostics.
@@ -1019,7 +1028,12 @@ fn try_launch_chrome_with_seed(
                 "Failed to capture Chrome stderr".to_string()
             })?;
             let reader = BufReader::new(stderr);
-            match wait_for_ws_url_until(reader, deadline, sandboxed_chrome(chrome_path, &args)) {
+            let fallback_deadline = std::time::Instant::now() + STDERR_FALLBACK_TIMEOUT;
+            match wait_for_ws_url_until(
+                reader,
+                fallback_deadline,
+                sandboxed_chrome(chrome_path, &args),
+            ) {
                 Ok(url) => url,
                 Err(fallback_err) => {
                     terminate_launched_chrome(&mut child);
@@ -1103,20 +1117,33 @@ fn wait_for_ws_url_until(
 ) -> Result<String, String> {
     let prefix = "DevTools listening on ";
     let mut stderr_lines: Vec<String> = Vec::new();
+    let mut timed_out = false;
 
     for line in reader.lines() {
+        // Checking the budget before each read would drop a line the browser
+        // already printed, which is the whole point of this fallback. Read
+        // first, then decide whether to keep going.
+        match line {
+            Ok(line) => {
+                if let Some(url) = line.strip_prefix(prefix) {
+                    return Ok(url.trim().to_string());
+                }
+                stderr_lines.push(line);
+            }
+            Err(e) => return Err(format!("Failed to read Chrome stderr: {}", e)),
+        }
         if std::time::Instant::now() > deadline {
-            return Err(chrome_launch_error(
-                "Timeout waiting for Chrome DevTools URL",
-                &stderr_lines,
-                sandboxed_chrome,
-            ));
+            timed_out = true;
+            break;
         }
-        let line = line.map_err(|e| format!("Failed to read Chrome stderr: {}", e))?;
-        if let Some(url) = line.strip_prefix(prefix) {
-            return Ok(url.trim().to_string());
-        }
-        stderr_lines.push(line);
+    }
+
+    if timed_out {
+        return Err(chrome_launch_error(
+            "Timeout waiting for Chrome DevTools URL",
+            &stderr_lines,
+            sandboxed_chrome,
+        ));
     }
 
     Err(chrome_launch_error(
@@ -2137,6 +2164,50 @@ fn expand_tilde(path: &str) -> String {
 mod tests {
     use super::*;
     use crate::test_utils::EnvGuard;
+
+    /// The stderr fallback used to check its deadline before reading a line, so
+    /// a browser that had already printed the endpoint was still reported as a
+    /// timeout once the DevToolsActivePort poll spent the shared budget
+    /// (snap Chromium on Ubuntu, #2673).
+    #[test]
+    fn stderr_fallback_returns_a_url_printed_before_an_expired_deadline() {
+        let stderr = "DevTools listening on ws://127.0.0.1:9222/devtools/browser/abc\n";
+        let expired = std::time::Instant::now() - Duration::from_secs(1);
+
+        let found = wait_for_ws_url_until(stderr.as_bytes(), expired, None)
+            .expect("a URL already on stderr must be returned");
+
+        assert_eq!(found, "ws://127.0.0.1:9222/devtools/browser/abc");
+    }
+
+    /// The URL must survive unrelated startup lines ahead of it, which is what
+    /// the fresh budget buys: the poll has already spent the original deadline,
+    /// so the loop would otherwise stop before reaching this line.
+    #[test]
+    fn stderr_fallback_reaches_a_url_behind_startup_noise() {
+        let stderr = "Some startup noise\nMore noise\nDevTools listening on ws://127.0.0.1:9222/devtools/browser/abc\n";
+        let fresh = std::time::Instant::now() + Duration::from_secs(5);
+
+        let found = wait_for_ws_url_until(stderr.as_bytes(), fresh, None)
+            .expect("the URL after unrelated lines must be found");
+
+        assert_eq!(found, "ws://127.0.0.1:9222/devtools/browser/abc");
+    }
+
+    /// A browser that printed unrelated lines and then exited is still reported
+    /// as having exited when the budget has not run out.
+    #[test]
+    fn stderr_fallback_reports_a_closed_stream_as_an_exit() {
+        let stderr = "Some startup noise\nAnother line\n";
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+
+        let error = wait_for_ws_url_until(stderr.as_bytes(), deadline, None).unwrap_err();
+
+        assert!(
+            error.contains("exited before providing DevTools URL"),
+            "unexpected error: {error}"
+        );
+    }
 
     #[test]
     fn test_dev_shm_capacity_threshold() {
