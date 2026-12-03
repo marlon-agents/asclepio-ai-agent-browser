@@ -33,7 +33,7 @@ use super::cdp::types::{
 use super::cookies;
 use super::diff;
 use super::downloads::{DownloadLedger, DownloadState};
-use super::element::RefMap;
+use super::element::{PressCheck, RefMap};
 use super::forms;
 use super::inspect_server::InspectServer;
 use super::interaction;
@@ -9513,7 +9513,7 @@ async fn handle_click(
             &state.ref_map,
             selector,
             &state.iframe_sessions,
-            true,
+            PressCheck::Click,
         )
         .await?;
         let offset = super::element::session_viewport_offset(
@@ -15067,6 +15067,55 @@ async fn handle_evalhandle(cmd: &Value, state: &DaemonState) -> Result<Value, St
 // Advanced interaction handlers
 // ---------------------------------------------------------------------------
 
+const MIN_DRAG_TRAVEL: f64 = 10.0;
+
+fn drag_start_waypoint(
+    sx: f64,
+    sy: f64,
+    target: &super::element::DragTargetGeometry,
+) -> Option<(f64, f64)> {
+    let dx = target.x - sx;
+    let dy = target.y - sy;
+    let distance = dx.abs().max(dy.abs());
+    if target.in_view && distance >= MIN_DRAG_TRAVEL {
+        return None;
+    }
+
+    let max_x = (target.viewport_width - 1.0).max(sx);
+    let max_y = (target.viewport_height - 1.0).max(sy);
+    let bounded = |x: f64, y: f64| (x.clamp(0.0, max_x), y.clamp(0.0, max_y));
+    let travel = |(x, y): (f64, f64)| (x - sx).abs().max((y - sy).abs());
+    let scale = if distance > 0.0 {
+        MIN_DRAG_TRAVEL / distance
+    } else {
+        0.0
+    };
+    let (x, y) = bounded(sx + dx * scale, sy + dy * scale);
+    if travel((x, y)).round() >= MIN_DRAG_TRAVEL {
+        return Some((x, y));
+    }
+
+    // At a viewport edge, use the axis with room while keeping as much of
+    // the target-directed motion as possible.
+    let alternatives = [
+        bounded(sx - MIN_DRAG_TRAVEL, y),
+        bounded(sx + MIN_DRAG_TRAVEL, y),
+        bounded(x, sy - MIN_DRAG_TRAVEL),
+        bounded(x, sy + MIN_DRAG_TRAVEL),
+    ];
+    let progress = |(x, y): (f64, f64)| (x - sx) * dx + (y - sy) * dy;
+    alternatives
+        .into_iter()
+        .filter(|&point| travel(point).round() >= MIN_DRAG_TRAVEL)
+        .max_by(|&a, &b| progress(a).total_cmp(&progress(b)))
+        .or_else(|| {
+            alternatives
+                .into_iter()
+                .max_by(|&a, &b| travel(a).total_cmp(&travel(b)))
+        })
+        .filter(|&point| travel(point) > 0.0)
+}
+
 async fn handle_drag(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
     let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
     let session_id = mgr.active_session_id()?.to_string();
@@ -15079,22 +15128,32 @@ async fn handle_drag(cmd: &Value, state: &mut DaemonState) -> Result<Value, Stri
         .and_then(|v| v.as_str())
         .ok_or("Missing 'target' parameter")?;
 
+    // Scrolling to the source can cause the page to render the drop target.
+    let _ = super::element::resolve_element_center(
+        &mgr.client,
+        &session_id,
+        &state.ref_map,
+        source,
+        &state.iframe_sessions,
+        PressCheck::Drag,
+    )
+    .await?;
+    let (_, _, checked_target_session_id) = super::element::resolve_element_center(
+        &mgr.client,
+        &session_id,
+        &state.ref_map,
+        target,
+        &state.iframe_sessions,
+        PressCheck::Drag,
+    )
+    .await?;
     let (sx, sy, source_session_id) = super::element::resolve_element_center(
         &mgr.client,
         &session_id,
         &state.ref_map,
         source,
         &state.iframe_sessions,
-        false,
-    )
-    .await?;
-    let (tx, ty, target_session_id) = super::element::resolve_element_center(
-        &mgr.client,
-        &session_id,
-        &state.ref_map,
-        target,
-        &state.iframe_sessions,
-        false,
+        PressCheck::Drag,
     )
     .await?;
 
@@ -15106,13 +15165,6 @@ async fn handle_drag(cmd: &Value, state: &mut DaemonState) -> Result<Value, Stri
         &mgr.client,
         &session_id,
         &source_session_id,
-        &state.iframe_sessions,
-    )
-    .await?;
-    let target_offset = super::element::session_viewport_offset(
-        &mgr.client,
-        &session_id,
-        &target_session_id,
         &state.iframe_sessions,
     )
     .await?;
@@ -15132,10 +15184,12 @@ async fn handle_drag(cmd: &Value, state: &mut DaemonState) -> Result<Value, Stri
         &state.recording_state.shared_cursor,
     )
     .await?;
+    // Blink uses the press count to decide whether to synthesize a click,
+    // even when pointer capture routes an offscreen release to the source.
     mgr.client
         .send_command(
             "Input.dispatchMouseEvent",
-            Some(json!({ "type": "mousePressed", "x": sx, "y": sy, "button": "left", "buttons": 1, "clickCount": 1 })),
+            Some(json!({ "type": "mousePressed", "x": sx, "y": sy, "button": "left", "buttons": 1, "clickCount": 0 })),
             Some(&source_session_id),
         )
         .await?;
@@ -15143,41 +15197,181 @@ async fn handle_drag(cmd: &Value, state: &mut DaemonState) -> Result<Value, Stri
         cursor.record(sx + source_offset.0, sy + source_offset.1, 1);
     }
 
-    // Move in steps to target, keeping the left button held (buttons: 1) so
-    // that the browser sees a drag rather than a plain pointer move.
     state.mouse_state.x = sx + source_offset.0;
     state.mouse_state.y = sy + source_offset.1;
     state.mouse_state.buttons = 1;
-    move_mouse_interpolated(
-        &mgr.client,
-        &target_session_id,
-        &mut state.mouse_state,
-        tx,
-        ty,
-        &PointerMoveOptions {
-            duration_ms: if human { 250 } else { 100 },
-            steps: (!human).then_some(10),
-            seed: options.seed.wrapping_add(1),
-            ..options
-        },
-        1,
-        target_offset,
-        &state.recording_state.shared_cursor,
-    )
-    .await?;
 
-    // Mouse up at target
-    mgr.client
-        .send_command(
-            "Input.dispatchMouseEvent",
-            Some(json!({ "type": "mouseReleased", "x": tx, "y": ty, "button": "left", "buttons": 0, "clickCount": 1 })),
-            Some(&target_session_id),
+    // Keep the initial movement on the planned line even in human mode.
+    let start_options = PointerMoveOptions {
+        mode: "instant".to_string(),
+        duration_ms: if human { 100 } else { 0 },
+        steps: Some(2),
+        ..options.clone()
+    };
+    let held_result: Result<(), String> = async {
+        let target_geometry = if source_session_id == checked_target_session_id {
+            super::element::measure_drag_target(
+                &mgr.client,
+                &session_id,
+                &state.ref_map,
+                target,
+                &state.iframe_sessions,
+                &source_session_id,
+            )
+            .await
+        } else {
+            None
+        };
+        let initial_move = target_geometry
+            .as_ref()
+            .and_then(|point| drag_start_waypoint(sx, sy, point));
+        if let Some((x, y)) = initial_move {
+            move_mouse_interpolated(
+                &mgr.client,
+                &source_session_id,
+                &mut state.mouse_state,
+                x,
+                y,
+                &start_options,
+                1,
+                source_offset,
+                &state.recording_state.shared_cursor,
+            )
+            .await?;
+        }
+
+        let (center_x, center_y, target_session_id) = super::element::resolve_element_center(
+            &mgr.client,
+            &session_id,
+            &state.ref_map,
+            target,
+            &state.iframe_sessions,
+            PressCheck::DropTarget,
         )
         .await?;
+        let (tx, ty) = super::element::select_drop_position(
+            &mgr.client,
+            &session_id,
+            &state.ref_map,
+            target,
+            &state.iframe_sessions,
+            (center_x, center_y, &target_session_id),
+        )
+        .await?;
+        let target_offset = super::element::session_viewport_offset(
+            &mgr.client,
+            &session_id,
+            &target_session_id,
+            &state.iframe_sessions,
+        )
+        .await?;
+
+        // Scrolling both ends to the center of the viewport can leave zero
+        // pointer travel for drag listeners with a movement threshold.
+        let start_x = state.mouse_state.x - target_offset.0;
+        let start_y = state.mouse_state.y - target_offset.1;
+        if initial_move.is_none()
+            && target_geometry.is_none_or(|point| !point.in_view)
+            && (tx - start_x).hypot(ty - start_y) < MIN_DRAG_TRAVEL
+        {
+            let waypoint_x = if start_x >= MIN_DRAG_TRAVEL {
+                start_x - MIN_DRAG_TRAVEL
+            } else {
+                start_x.max(0.0) + MIN_DRAG_TRAVEL
+            };
+            move_mouse_interpolated(
+                &mgr.client,
+                &target_session_id,
+                &mut state.mouse_state,
+                waypoint_x,
+                ty,
+                &start_options,
+                1,
+                target_offset,
+                &state.recording_state.shared_cursor,
+            )
+            .await?;
+        }
+
+        move_mouse_interpolated(
+            &mgr.client,
+            &target_session_id,
+            &mut state.mouse_state,
+            tx,
+            ty,
+            &PointerMoveOptions {
+                duration_ms: if human { 250 } else { 100 },
+                steps: (!human).then_some(10),
+                seed: options.seed.wrapping_add(1),
+                ..options
+            },
+            1,
+            target_offset,
+            &state.recording_state.shared_cursor,
+        )
+        .await?;
+
+        if (tx, ty) != (center_x, center_y) {
+            // The move onto a narrow target can trigger dragenter. A held move
+            // at the same point lets Chrome send dragover before releasing.
+            move_mouse_interpolated(
+                &mgr.client,
+                &target_session_id,
+                &mut state.mouse_state,
+                tx,
+                ty,
+                &PointerMoveOptions {
+                    duration_ms: 0,
+                    steps: Some(1),
+                    ..start_options.clone()
+                },
+                1,
+                target_offset,
+                &state.recording_state.shared_cursor,
+            )
+            .await?;
+        }
+
+        super::element::validate_drop_release(
+            &mgr.client,
+            &session_id,
+            &state.ref_map,
+            target,
+            &state.iframe_sessions,
+            (tx, ty, &target_session_id),
+        )
+        .await?;
+
+        mgr.client
+            .send_command(
+                "Input.dispatchMouseEvent",
+                Some(json!({ "type": "mouseReleased", "x": tx, "y": ty, "button": "left", "buttons": 0, "clickCount": 0 })),
+                Some(&target_session_id),
+            )
+            .await?;
+        Ok(())
+    }
+    .await;
+
+    if held_result.is_err() {
+        let _ = mgr
+            .client
+            .send_command_no_params("Input.cancelDragging", Some(&source_session_id))
+            .await;
+        let _ = mgr
+            .client
+            .send_command(
+                "Input.dispatchMouseEvent",
+                Some(json!({ "type": "mouseReleased", "x": -1.0, "y": -1.0, "button": "left", "buttons": 0, "clickCount": 0 })),
+                Some(&source_session_id),
+            )
+            .await;
+    }
     state.mouse_state.buttons = 0;
     if let Ok(mut cursor) = state.recording_state.shared_cursor.lock() {
-        cursor.record(tx + target_offset.0, ty + target_offset.1, 0);
+        cursor.record(state.mouse_state.x, state.mouse_state.y, 0);
     }
+    held_result?;
 
     Ok(json!({ "dragged": true, "source": source, "target": target }))
 }

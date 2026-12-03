@@ -4,7 +4,9 @@ use serde_json::Value;
 
 use super::cdp::client::CdpClient;
 use super::cdp::types::*;
-use super::click_point::{place_in_dispatch_viewport, ClickPoint};
+use super::click_point::{
+    content_quad_center, drop_point_in_document, place_in_dispatch_viewport, ClickPoint, DropPoint,
+};
 
 const BFCACHE_LRU_CAPACITY: usize = 6;
 
@@ -588,21 +590,15 @@ async fn resolve_center_in_same_process_frame(
     host_session: &str,
     frame_id: &str,
     selector: &str,
-    require_actionable: bool,
+    check: PressCheck,
 ) -> Result<(f64, f64), String> {
     let object_id =
         resolve_object_in_same_process_frame(client, host_session, frame_id, selector).await?;
 
     let result = async {
-        let mut point = node_click_point(
-            client,
-            host_session,
-            &object_id,
-            selector,
-            require_actionable,
-        )
-        .await?
-        .ok_or_else(|| format!("Element not found in the selected frame: {}", selector))?;
+        let mut point = node_click_point(client, host_session, &object_id, selector, check)
+            .await?
+            .ok_or_else(|| format!("Element not found in the selected frame: {}", selector))?;
 
         let describe: Value = client
             .send_command(
@@ -623,6 +619,7 @@ async fn resolve_center_in_same_process_frame(
             backend_node_id,
             &mut point,
             selector,
+            check.checks_blocker(),
         )
         .await?;
         Ok((point.x, point.y))
@@ -819,7 +816,7 @@ async fn resolve_ref_center(
     ref_id: &str,
     selector_or_ref: &str,
     iframe_sessions: &HashMap<String, String>,
-    require_actionable: bool,
+    check: PressCheck,
 ) -> Result<(f64, f64, String), String> {
     let effective_session_id = match entry.frame_id.as_deref() {
         Some(fid) => find_frame_host_session(client, session_id, fid, iframe_sessions).await?,
@@ -837,7 +834,7 @@ async fn resolve_ref_center(
                 effective_session_id,
                 &object_id,
                 selector_or_ref,
-                require_actionable,
+                check,
             )
             .await?
             {
@@ -848,6 +845,7 @@ async fn resolve_ref_center(
                     backend_node_id,
                     &mut point,
                     selector_or_ref,
+                    check.checks_blocker(),
                 )
                 .await?;
                 return Ok((point.x, point.y, effective_session_id.to_string()));
@@ -878,7 +876,7 @@ async fn resolve_ref_center(
         effective_session_id,
         &object_id,
         selector_or_ref,
-        require_actionable,
+        check,
     )
     .await?
     .ok_or_else(|| format!("Element not found: {}", selector_or_ref))?;
@@ -889,6 +887,7 @@ async fn resolve_ref_center(
         fresh_id,
         &mut point,
         selector_or_ref,
+        check.checks_blocker(),
     )
     .await?;
     Ok((point.x, point.y, effective_session_id.to_string()))
@@ -900,7 +899,7 @@ pub async fn resolve_element_center(
     ref_map: &RefMap,
     selector_or_ref: &str,
     iframe_sessions: &HashMap<String, String>,
-    require_actionable: bool,
+    check: PressCheck,
 ) -> Result<(f64, f64, String), String> {
     if let Some(ref_id) = parse_ref(selector_or_ref) {
         let entry = ref_map.resolve_entry(session_id, &ref_id)?;
@@ -912,7 +911,7 @@ pub async fn resolve_element_center(
             &ref_id,
             selector_or_ref,
             iframe_sessions,
-            require_actionable,
+            check,
         )
         .await;
         // A document replaced during resolution explains a failure here and
@@ -928,9 +927,7 @@ pub async fn resolve_element_center(
         // Cross-process iframe: its dedicated session's main frame IS the
         // iframe, so plain document-rooted resolution works there.
         if iframe_sessions.get(&frame_id).map(String::as_str) == Some(host_session.as_str()) {
-            let (x, y) =
-                resolve_by_selector(client, &host_session, selector_or_ref, require_actionable)
-                    .await?;
+            let (x, y) = resolve_by_selector(client, &host_session, selector_or_ref, check).await?;
             return Ok((x, y, host_session));
         }
         let (x, y) = resolve_center_in_same_process_frame(
@@ -938,13 +935,12 @@ pub async fn resolve_element_center(
             &host_session,
             &frame_id,
             selector_or_ref,
-            require_actionable,
+            check,
         )
         .await?;
         return Ok((x, y, host_session));
     }
-    let (x, y) =
-        resolve_by_selector(client, session_id, selector_or_ref, require_actionable).await?;
+    let (x, y) = resolve_by_selector(client, session_id, selector_or_ref, check).await?;
     Ok((x, y, session_id.to_string()))
 }
 
@@ -1047,16 +1043,27 @@ async fn node_click_point(
     session_id: &str,
     object_id: &str,
     target: &str,
-    require_actionable: bool,
+    check: PressCheck,
 ) -> Result<Option<ClickPoint>, String> {
+    let check_disabled = check.rejects_disabled();
+    let scroll = check.scroll_target();
+    let point = match check {
+        PressCheck::ReleaseDrop(DropPoint::ViewportPixels(point)) => {
+            serde_json::json!({ "x": point.x, "y": point.y })
+        }
+        PressCheck::ReleaseDrop(DropPoint::FrameFraction { x, y }) => {
+            serde_json::json!({ "x": x, "y": y, "frameRelative": true })
+        }
+        _ => Value::Null,
+    };
     let function = format!(
         r#"async function() {{
             if (!this.isConnected) return {{ connected: false }};
             const doc = this.ownerDocument || document;
             const clickPoint = {CLICK_POINT_JS};
-            const point = await clickPoint(this, doc);
+            const point = await clickPoint(this, doc, '{scroll}', {point});
             const notActionable = {ACTIONABILITY_JS};
-            return {{ connected: true, x: point.x, y: point.y, reason: notActionable(this, point.inView) }};
+            return {{ connected: true, x: point.x, y: point.y, reason: notActionable(this, point.inView, {check_disabled}) }};
         }}"#,
     );
     let result = client
@@ -1079,10 +1086,8 @@ async fn node_click_point(
     {
         return Ok(None);
     }
-    if require_actionable {
-        if let Some(reason) = value.and_then(|v| v.get("reason")).and_then(|v| v.as_str()) {
-            return Err(not_actionable_error(target, reason));
-        }
+    if let Some(err) = check.rejection(target, value) {
+        return Err(err);
     }
     match (
         value.and_then(|v| v.get("x")).and_then(|v| v.as_f64()),
@@ -1225,6 +1230,199 @@ pub async fn resolve_element_object_id(
         .object_id
         .ok_or_else(|| format!("Element not found: {}", selector_or_ref))?;
     Ok((object_id, session_id.to_string()))
+}
+
+/// Choose a point that CDP can hit-test before moving the held pointer there.
+pub(super) async fn select_drop_position(
+    client: &CdpClient,
+    page_session: &str,
+    ref_map: &RefMap,
+    target: &str,
+    iframe_sessions: &HashMap<String, String>,
+    release: (f64, f64, &str),
+) -> Result<(f64, f64), String> {
+    let (x, y, dispatch_session) = release;
+    if x.fract() == 0.0 && y.fract() == 0.0 {
+        return Ok((x, y));
+    }
+
+    let (left, right) = (x.floor(), x.ceil());
+    let (top, bottom) = (y.floor(), y.ceil());
+    let mut candidates = [(left, top), (right, top), (left, bottom), (right, bottom)];
+    let distance = |&(px, py): &(f64, f64)| (px - x).hypot(py - y);
+    candidates.sort_by(|a, b| distance(a).total_cmp(&distance(b)));
+
+    let mut rejection = None;
+    for (index, &point) in candidates.iter().enumerate() {
+        if candidates[..index].contains(&point) {
+            continue;
+        }
+        match validate_drop_release(
+            client,
+            page_session,
+            ref_map,
+            target,
+            iframe_sessions,
+            (point.0, point.1, dispatch_session),
+        )
+        .await
+        {
+            Ok(()) => return Ok(point),
+            Err(reason) => {
+                rejection.get_or_insert(reason);
+            }
+        }
+    }
+
+    Err(format!(
+        "Cannot find a reachable whole-pixel drop point for '{}': {}",
+        target,
+        rejection.as_deref().unwrap_or("no candidate point")
+    ))
+}
+
+/// Confirm the drop still reaches the intended element after the held move.
+pub(super) async fn validate_drop_release(
+    client: &CdpClient,
+    page_session: &str,
+    ref_map: &RefMap,
+    target: &str,
+    iframe_sessions: &HashMap<String, String>,
+    release: (f64, f64, &str),
+) -> Result<(), String> {
+    let (x, y, dispatch_session) = release;
+    let (object_id, target_session) =
+        resolve_element_object_id(client, page_session, ref_map, target, iframe_sessions).await?;
+    let result = async {
+        if target_session != dispatch_session {
+            return Err(format!(
+                "The drop point for '{}' changed during the drag",
+                target
+            ));
+        }
+        let frame_id = target_frame_id(ref_map, target).filter(|frame| {
+            iframe_sessions.get(frame).map(String::as_str) != Some(dispatch_session)
+        });
+        let point = drop_point_in_document(
+            client,
+            dispatch_session,
+            frame_id.as_deref(),
+            &object_id,
+            target,
+            ClickPoint { x, y },
+        )
+        .await?;
+        node_click_point(
+            client,
+            &target_session,
+            &object_id,
+            target,
+            PressCheck::ReleaseDrop(point),
+        )
+        .await?
+        .map(|_| ())
+        .ok_or_else(|| format!("Element not found: {}", target))
+    }
+    .await;
+    let _ = client
+        .send_command(
+            "Runtime.releaseObject",
+            Some(serde_json::json!({ "objectId": object_id })),
+            Some(&target_session),
+        )
+        .await;
+    result
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct DragTargetGeometry {
+    pub x: f64,
+    pub y: f64,
+    pub in_view: bool,
+    pub viewport_width: f64,
+    pub viewport_height: f64,
+}
+
+pub(super) async fn measure_drag_target(
+    client: &CdpClient,
+    session_id: &str,
+    ref_map: &RefMap,
+    target: &str,
+    iframe_sessions: &HashMap<String, String>,
+    source_session_id: &str,
+) -> Option<DragTargetGeometry> {
+    let (object_id, target_session_id) =
+        resolve_element_object_id(client, session_id, ref_map, target, iframe_sessions)
+            .await
+            .ok()?;
+    let geometry = async {
+        if target_session_id != source_session_id {
+            return None;
+        }
+        let function = format!(
+            r#"async function() {{
+                if (!this.isConnected) return null;
+                const point = await ({CLICK_POINT_JS})(this, this.ownerDocument, 'none');
+                if (({ACTIONABILITY_JS})(this, true, false)) return null;
+                return {{
+                    x: point.x, y: point.y, inView: point.inView,
+                    viewportWidth: point.view.innerWidth, viewportHeight: point.view.innerHeight,
+                }};
+            }}"#
+        );
+        let result: Result<EvaluateResult, String> = client
+            .send_command_typed(
+                "Runtime.callFunctionOn",
+                &CallFunctionOnParams {
+                    function_declaration: function,
+                    object_id: Some(object_id.clone()),
+                    arguments: None,
+                    return_by_value: Some(true),
+                    await_promise: Some(true),
+                },
+                Some(&target_session_id),
+            )
+            .await;
+        let mut geometry: DragTargetGeometry =
+            serde_json::from_value(result.ok()?.result.value?).ok()?;
+        if parse_ref(target).is_some() || target_frame_id(ref_map, target).is_some() {
+            // Refs and frame selectors are pressed in the CDP viewport. A
+            // page-script frame walk can stop at a cross-origin ancestor.
+            let point = content_quad_center(
+                client,
+                &target_session_id,
+                serde_json::json!({ "objectId": object_id }),
+            )
+            .await
+            .ok()??;
+            let metrics = client
+                .send_command_no_params("Page.getLayoutMetrics", Some(&target_session_id))
+                .await
+                .ok()?;
+            let viewport = metrics
+                .get("cssLayoutViewport")
+                .or_else(|| metrics.get("layoutViewport"))?;
+            geometry.x = point.x.round();
+            geometry.y = point.y.round();
+            geometry.viewport_width = viewport.get("clientWidth")?.as_f64()?;
+            geometry.viewport_height = viewport.get("clientHeight")?.as_f64()?;
+            geometry.in_view &= geometry.x >= 0.0
+                && geometry.x < geometry.viewport_width
+                && geometry.y >= 0.0
+                && geometry.y < geometry.viewport_height;
+        }
+        Some(geometry)
+    }
+    .await;
+    let _ = client
+        .send_command(
+            "Runtime.releaseObject",
+            Some(serde_json::json!({ "objectId": object_id })),
+            Some(&target_session_id),
+        )
+        .await;
+    geometry
 }
 
 pub(crate) const IS_CONNECTED_JS: &str = "function() { return this.isConnected; }";
@@ -1508,15 +1706,17 @@ pub(crate) const BLOCKER_AT_JS: &str = r#"(doc, el, x, y, rejectInteractiveDesce
     return desc;
 }"#;
 
-const CLICK_POINT_JS: &str = r#"(async (el, doc) => {
+const CLICK_POINT_JS: &str = r#"(async (el, doc, scroll = 'element', point = null) => {
     const measure = () => {
+        const own = doc.defaultView || window;
         const r = el.getBoundingClientRect();
-        const lx = r.x + r.width / 2;
-        const ly = r.y + r.height / 2;
+        const lx = point ? point.x * (point.frameRelative ? own.innerWidth : 1) : r.x + r.width / 2;
+        const ly = point ? point.y * (point.frameRelative ? own.innerHeight : 1) : r.y + r.height / 2;
+        const box = r.width > 0 || r.height > 0;
+        let reachable = lx >= 0 && ly >= 0 && lx < own.innerWidth && ly < own.innerHeight;
+        if (point) return { x: lx, y: ly, lx: lx, ly: ly, frames: [], view: own, inView: reachable, box: box };
         let x = lx;
         let y = ly;
-        const own = doc.defaultView || window;
-        let reachable = lx >= 0 && ly >= 0 && lx < own.innerWidth && ly < own.innerHeight;
         const frames = [];
         let win = own;
         while (win && win.frameElement) {
@@ -1554,8 +1754,32 @@ const CLICK_POINT_JS: &str = r#"(async (el, doc) => {
         }
         const view = win || own;
         reachable = reachable && x >= 0 && y >= 0 && x < view.innerWidth && y < view.innerHeight;
-        return { x: x, y: y, lx: lx, ly: ly, frames: frames, view: view, inView: reachable, box: r.width > 0 || r.height > 0 };
+        return { x: x, y: y, lx: lx, ly: ly, frames: frames, view: view, inView: reachable, box: box };
     };
+    const pointInView = (m) => {
+        if (!m.inView) return false;
+        const root = el.getRootNode();
+        if (!root.elementsFromPoint) return true;
+        const hitsTarget = () => root.elementsFromPoint(m.lx, m.ly).some(hit => el.contains(hit));
+        if (hitsTarget()) return true;
+        if (!el.style || doc.defaultView?.getComputedStyle(el).pointerEvents !== 'none') return false;
+
+        // Include passive targets in the hit test, then restore their style
+        // before dispatch so a drop overlay can still receive input.
+        const originalStyle = el.getAttribute('style');
+        try {
+            el.style.setProperty('pointer-events', 'auto', 'important');
+            return hitsTarget();
+        } finally {
+            if (originalStyle === null) el.removeAttribute('style');
+            else el.setAttribute('style', originalStyle);
+        }
+    };
+    let m = measure();
+    if (scroll !== 'element') {
+        m.inView = pointInView(m);
+        if (scroll === 'none' || m.inView) return m;
+    }
     const settle = async (m) => {
         for (let i = 0; i < 5; i++) {
             await new Promise((resolve) => {
@@ -1569,44 +1793,47 @@ const CLICK_POINT_JS: &str = r#"(async (el, doc) => {
         }
         return m;
     };
-    let m = measure();
     if (el.scrollIntoViewIfNeeded) {
         el.scrollIntoViewIfNeeded(true);
         const next = measure();
         m = next.x !== m.x || next.y !== m.y ? await settle(next) : next;
     }
+    if (scroll === 'center') m.inView = pointInView(m);
     for (let scrolls = 0; scrolls < 2 && m.box && !m.inView; scrolls++) {
         el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
         for (const frame of [...m.frames].reverse()) frame.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
         m = await settle(measure());
+        if (scroll === 'center') m.inView = pointInView(m);
     }
     return { x: m.x, y: m.y, lx: m.lx, ly: m.ly, view: m.view, inView: m.inView };
 })"#;
 
-/// Returns why a click at (x, y) cannot reach `el`, or null when it can.
-/// It fails open when the engine lacks an API it needs.
-pub(crate) const ACTIONABILITY_JS: &str = r#"(el, inView) => {
+/// Fails open when the engine lacks an API it needs.
+pub(crate) const ACTIONABILITY_JS: &str = r#"(el, inView, checkDisabled = true) => {
     try {
         const rect = el.getBoundingClientRect();
         if ((rect.width <= 0 && rect.height <= 0) || ['hidden', 'collapse'].includes(el.ownerDocument.defaultView.getComputedStyle(el).visibility)) return 'not visible';
-        if (el.disabled || el.matches(':disabled')) return 'disabled';
+        if (checkDisabled && (el.disabled || el.matches(':disabled'))) return 'disabled';
         if (!inView) return 'outside the viewport';
     } catch (e) {}
     return null;
 }"#;
 
-fn build_selector_js(selector: &str) -> String {
+fn build_selector_js(selector: &str, check: PressCheck) -> String {
     let find_expr = build_find_element_js(selector);
+    let check_disabled = check.rejects_disabled();
+    let check_blocker = check.checks_blocker();
+    let scroll = check.scroll_target();
     format!(
         r#"(async () => {{
             const el = {find_expr};
             if (!el) return null;
             const clickPoint = {CLICK_POINT_JS};
-            const point = await clickPoint(el, document);
+            const point = await clickPoint(el, document, '{scroll}');
             const blockerAt = {BLOCKER_AT_JS};
             const notActionable = {ACTIONABILITY_JS};
             const topDoc = (point.view && point.view.document) || document;
-            return {{ x: point.x, y: point.y, reason: notActionable(el, point.inView), blocker: blockerAt(document, el, point.lx, point.ly) || blockerAt(topDoc, el, point.x, point.y) }};
+            return {{ x: point.x, y: point.y, reason: notActionable(el, point.inView, {check_disabled}), blocker: {check_blocker} ? (blockerAt(document, el, point.lx, point.ly) || blockerAt(topDoc, el, point.x, point.y)) : null }};
         }})()"#,
     )
 }
@@ -1615,9 +1842,9 @@ async fn resolve_by_selector(
     client: &CdpClient,
     session_id: &str,
     selector: &str,
-    require_actionable: bool,
+    check: PressCheck,
 ) -> Result<(f64, f64), String> {
-    let js = build_selector_js(selector);
+    let js = build_selector_js(selector, check);
 
     let result: EvaluateResult = client
         .send_command_typed(
@@ -1632,13 +1859,8 @@ async fn resolve_by_selector(
         .await?;
 
     let val = result.result.value.unwrap_or(Value::Null);
-    if require_actionable {
-        if let Some(reason) = val.get("reason").and_then(|v| v.as_str()) {
-            return Err(not_actionable_error(selector, reason));
-        }
-    }
-    if let Some(blocker) = val.get("blocker").and_then(|v| v.as_str()) {
-        return Err(intercepted_error(selector, blocker));
+    if let Some(err) = check.rejection(selector, Some(&val)) {
+        return Err(err);
     }
     let x = val.get("x").and_then(|v| v.as_f64());
     let y = val.get("y").and_then(|v| v.as_f64());
@@ -1661,6 +1883,54 @@ pub(crate) fn not_actionable_error(target: &str, reason: &str) -> String {
         "Element '{}' is {}, so the click would not reach it",
         target, reason
     )
+}
+
+#[derive(Clone, Copy)]
+pub enum PressCheck {
+    Unobscured,
+    Click,
+    Drag,
+    DropTarget,
+    ReleaseDrop(DropPoint),
+}
+
+impl PressCheck {
+    fn scroll_target(self) -> &'static str {
+        match self {
+            Self::DropTarget => "center",
+            Self::ReleaseDrop(_) => "none",
+            _ => "element",
+        }
+    }
+
+    fn rejects_disabled(self) -> bool {
+        matches!(self, PressCheck::Click)
+    }
+
+    pub(super) fn checks_blocker(self) -> bool {
+        !matches!(self, PressCheck::DropTarget | PressCheck::ReleaseDrop(_))
+    }
+
+    fn rejection(self, target: &str, point: Option<&Value>) -> Option<String> {
+        let action = match self {
+            PressCheck::Unobscured => None,
+            PressCheck::Click => Some("click"),
+            PressCheck::Drag | PressCheck::DropTarget | PressCheck::ReleaseDrop(_) => Some("drag"),
+        };
+        let point = point?;
+        let reason = point.get("reason").and_then(|v| v.as_str());
+        if let (Some(action), Some(reason)) = (action, reason) {
+            return Some(format!(
+                "Element '{}' is {}, so the {} would not reach it",
+                target, reason, action
+            ));
+        }
+        if self.checks_blocker() {
+            let blocker = point.get("blocker")?.as_str()?;
+            return Some(intercepted_error(target, blocker));
+        }
+        None
+    }
 }
 
 pub(crate) const ELEMENT_TEXT_JS: &str =
@@ -1960,7 +2230,7 @@ pub(crate) async fn place_object_click_point(
     object_id: &str,
     target: &str,
 ) -> Result<(f64, f64), String> {
-    let mut point = node_click_point(client, session_id, object_id, target, true)
+    let mut point = node_click_point(client, session_id, object_id, target, PressCheck::Click)
         .await?
         .ok_or_else(|| format!("Element not found: {target}"))?;
     let describe: Value = client
@@ -2680,28 +2950,28 @@ mod tests {
 
     #[test]
     fn test_build_selector_js_css() {
-        let js = build_selector_js("#submit-btn");
+        let js = build_selector_js("#submit-btn", PressCheck::Unobscured);
         assert!(js.contains("document.querySelector(\"#submit-btn\")"));
         assert!(!js.contains("document.evaluate"));
     }
 
     #[test]
     fn test_build_selector_js_xpath() {
-        let js = build_selector_js("xpath=//button[@id='ok']");
+        let js = build_selector_js("xpath=//button[@id='ok']", PressCheck::Unobscured);
         assert!(js.contains("document.evaluate(\"//button[@id='ok']\", document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null)"));
         assert!(!js.contains("document.querySelector"));
     }
 
     #[test]
     fn test_build_selector_js_xpath_empty() {
-        let js = build_selector_js("xpath=");
+        let js = build_selector_js("xpath=", PressCheck::Unobscured);
         assert!(js.contains("document.evaluate"));
     }
 
     #[test]
     fn test_build_selector_js_not_xpath_prefix() {
         // "xpath" without "=" should be treated as CSS selector
-        let js = build_selector_js("xpath//div");
+        let js = build_selector_js("xpath//div", PressCheck::Unobscured);
         assert!(js.contains("document.querySelector"));
     }
 
@@ -2761,5 +3031,72 @@ mod tests {
         let session = resolve_frame_session(None, "parent-session", &iframe_sessions);
 
         assert_eq!(session, "parent-session");
+    }
+
+    #[test]
+    fn press_check_rejection_matches_each_gesture_stage() {
+        fn point(x: f64, reason: Option<&str>, blocker: Option<&str>) -> Value {
+            serde_json::json!({ "x": x, "y": 20.0, "reason": reason, "blocker": blocker })
+        }
+
+        let clear = point(10.0, None, None);
+        for check in [
+            PressCheck::Unobscured,
+            PressCheck::Click,
+            PressCheck::Drag,
+            PressCheck::DropTarget,
+        ] {
+            assert_eq!(check.rejection("#t", Some(&clear)), None);
+            assert_eq!(check.rejection("#t", None), None);
+        }
+
+        let hidden = point(0.0, Some("not visible"), Some("div#overlay"));
+        let covered_overlay = intercepted_error("#t", "div#overlay");
+        let not_visible_click =
+            "Element '#t' is not visible, so the click would not reach it".to_string();
+        let not_visible_drag =
+            "Element '#t' is not visible, so the drag would not reach it".to_string();
+        assert_eq!(
+            PressCheck::Unobscured.rejection("#t", Some(&hidden)),
+            Some(covered_overlay)
+        );
+        assert_eq!(
+            PressCheck::Click.rejection("#t", Some(&hidden)),
+            Some(not_visible_click)
+        );
+        assert_eq!(
+            PressCheck::Drag.rejection("#t", Some(&hidden)),
+            Some(not_visible_drag.clone())
+        );
+        assert_eq!(
+            PressCheck::DropTarget.rejection("#t", Some(&hidden)),
+            Some(not_visible_drag)
+        );
+
+        let offscreen = point(-200.0, Some("outside the viewport"), None);
+        let outside_drag =
+            "Element '#t' is outside the viewport, so the drag would not reach it".to_string();
+        assert_eq!(
+            PressCheck::Unobscured.rejection("#t", Some(&offscreen)),
+            None
+        );
+        assert_eq!(
+            PressCheck::Drag.rejection("#t", Some(&offscreen)),
+            Some(outside_drag.clone())
+        );
+        assert_eq!(
+            PressCheck::DropTarget.rejection("#t", Some(&offscreen)),
+            Some(outside_drag)
+        );
+
+        let covered = point(10.0, None, Some("div#drop-overlay"));
+        let covered_drop = intercepted_error("#t", "div#drop-overlay");
+        for check in [PressCheck::Unobscured, PressCheck::Click, PressCheck::Drag] {
+            assert_eq!(
+                check.rejection("#t", Some(&covered)),
+                Some(covered_drop.clone())
+            );
+        }
+        assert_eq!(PressCheck::DropTarget.rejection("#t", Some(&covered)), None);
     }
 }
